@@ -42,11 +42,11 @@ class DownloadService : Service() {
         val height = intent?.getIntExtra(EXTRA_HEIGHT, 240) ?: 240
         val parallel = (intent?.getIntExtra(EXTRA_PARALLEL, 4) ?: 4).coerceIn(1, 16)
         stopping = false
-        logFile.writeText("DASH download session started\n")
+        logFile.appendText("\n--- DASH download session started / resumed ---\n")
         startForeground(NOTIFICATION_ID, notification("Starting video + audio download…", null, true))
         acquireWakeLock()
         worker.execute { runDownload(url, key, height, parallel) }
-        return START_NOT_STICKY
+        return START_REDELIVER_INTENT
     }
 
     private fun acquireWakeLock() {
