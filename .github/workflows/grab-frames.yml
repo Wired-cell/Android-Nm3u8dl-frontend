@@ -34,15 +34,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      VIDEO_URL: ${{ inputs.video_url }}
-      KEY: ${{ inputs.decryption_key }}
-      MAX_HEIGHT: ${{ inputs.max_height }}
-      FRAME_COUNT: ${{ inputs.frame_count }}
-      SECONDS_BETWEEN: ${{ inputs.seconds_between }}
       BENTO4_VERSION: '1-6-0-641'
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Mask sensitive workflow inputs
+        shell: bash
+        env:
+          SIGNED_MPD_URL: ${{ inputs.video_url }}
+          DECRYPTION_KEY: ${{ inputs.decryption_key }}
+        run: |
+          echo "::add-mask::$SIGNED_MPD_URL"
+          echo "::add-mask::$DECRYPTION_KEY"
 
       - name: Install tooling
         run: |
@@ -60,6 +64,8 @@ jobs:
           echo "$BENTO_BIN" >> "$GITHUB_PATH"
 
       - name: Fetch MPD
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
         run: |
           set -euo pipefail
           curl --fail --location --silent --show-error --retry 0 "$VIDEO_URL" -o mpd.xml
@@ -68,15 +74,16 @@ jobs:
           wc -c mpd.xml
 
       - name: Fetch every audio and selected video segment
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
+          MAX_HEIGHT: ${{ inputs.max_height }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import math
           import os
           import re
-          import urllib.error
           import urllib.parse
-          import urllib.request
           import xml.etree.ElementTree as ET
 
           NS = "{urn:mpeg:dash:schema:mpd:2011}"
@@ -176,18 +183,38 @@ jobs:
 
           def fetch(url, label, output):
               p = urllib.parse.urlsplit(url)
+              full_path = safe_full_path(url)
               if not p.scheme or not p.netloc or p.query:
-                  raise RuntimeError("Invalid media URL for " + label + ": " + safe_full_path(url))
-              request = urllib.request.Request(url, headers={"User-Agent": UA})
-              try:
-                  with urllib.request.urlopen(request, timeout=120) as response, open(output, "ab") as stream:
-                      data = response.read()
-                      if not data:
-                          raise RuntimeError(label + " returned an empty response: " + safe_full_path(url))
-                      stream.write(data)
-              except urllib.error.HTTPError as error:
-                  raise RuntimeError(f"{label}: HTTP {error.code} {error.reason} at {safe_full_path(url)}")
-              print(f"GET {safe_full_path(url)} -> OK ({os.path.getsize(output)} bytes accumulated)", flush=True)
+                  raise RuntimeError("INVALID REQUEST " + label + ": " + full_path)
+              print(f"REQUEST {label}: GET {full_path}", flush=True)
+              temporary = output + ".part"
+              command = [
+                  "curl", "--location", "--silent", "--show-error",
+                  "--fail", "--retry", "2", "--retry-all-errors",
+                  "--connect-timeout", "20", "--max-time", "180",
+                  "--user-agent", UA, "--output", temporary,
+                  "--write-out", "%{http_code}", url
+              ]
+              import subprocess
+              result = subprocess.run(command, text=True, capture_output=True)
+              if result.returncode != 0:
+                  try:
+                      os.remove(temporary)
+                  except FileNotFoundError:
+                      pass
+                  status = result.stdout.strip() or "no HTTP status"
+                  detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "curl request failed"
+                  raise RuntimeError(f"FAILED {label}: HTTP {status}; {detail}; FULL PATH: {full_path}")
+              if not os.path.exists(temporary) or os.path.getsize(temporary) == 0:
+                  raise RuntimeError(f"FAILED {label}: empty response; FULL PATH: {full_path}")
+              with open(output, "ab") as stream, open(temporary, "rb") as downloaded:
+                  while True:
+                      block = downloaded.read(1024 * 1024)
+                      if not block:
+                          break
+                      stream.write(block)
+              os.remove(temporary)
+              print(f"SUCCESS {label}: {full_path} ({os.path.getsize(output)} bytes accumulated)", flush=True)
 
           root = ET.parse("mpd.xml").getroot()
           total_duration = parse_duration(root.get("mediaPresentationDuration"))
@@ -246,6 +273,8 @@ jobs:
           PY
 
       - name: Decrypt both tracks with Bento4
+        env:
+          KEY: ${{ inputs.decryption_key }}
         run: |
           set -euo pipefail
           mp4decrypt --show-progress --key "$KEY" video_encrypted.mp4 video_clear.mp4
@@ -265,6 +294,10 @@ jobs:
             -show_entries format=duration -of default=nw=1 full-video.mp4 | tee probe.txt
 
       - name: Extract frame captures
+        env:
+          MAX_HEIGHT: ${{ inputs.max_height }}
+          FRAME_COUNT: ${{ inputs.frame_count }}
+          SECONDS_BETWEEN: ${{ inputs.seconds_between }}
         run: |
           set -euo pipefail
           mkdir -p shots
