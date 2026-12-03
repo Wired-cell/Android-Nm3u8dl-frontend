@@ -8,6 +8,7 @@ import java.net.URI
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.xml.parsers.DocumentBuilderFactory
@@ -45,8 +46,9 @@ class DashFetcher(
     private fun downloadTrack(track: Track, output: File): File {
         output.delete()
         val pool = Executors.newFixedThreadPool(parallelism)
+        val completion = ExecutorCompletionService<Pair<Int, File>>(pool)
         val parts = track.segments.mapIndexed { index, segment ->
-            pool.submit(Callable {
+            completion.submit(Callable {
                 checkCancelled()
                 val part = File(workDir, "${track.name.lowercase(Locale.US)}-${index.toString().padStart(5, '0')}.part")
                 fetchFile(segment.url, part)
@@ -55,19 +57,28 @@ class DashFetcher(
         }
         var bytes = 0L
         try {
-            // Drain every future before failing the track. A single exhausted segment
-            // must not cancel unrelated requests that are still retrying/downloading.
+            // Consume completed requests as they finish so the UI receives live progress.
+            // Keep the files indexed so final assembly remains in manifest order.
             val completed = arrayOfNulls<File>(parts.size)
             val failures = mutableListOf<String>()
-            parts.forEachIndexed { index, future ->
+            var finished = 0
+            repeat(parts.size) {
                 checkCancelled()
+                val future = completion.take()
                 try {
-                    val (_, part) = future.get()
+                    val (index, part) = future.get()
                     completed[index] = part
+                    finished++
+                    bytes += part.length()
+                    progress(track.name, finished, track.segments.size, bytes)
+                    if (finished == 1 || finished % 25 == 0 || finished == track.segments.size)
+                        log("${track.name}: ${finished}/${track.segments.size} segments downloaded · ${String.format(Locale.US, "%.2f MB", bytes / 1_000_000.0)}")
                 } catch (e: java.util.concurrent.ExecutionException) {
+                    if (cancelled) throw InterruptedException("Download stopped by user.")
                     val cause = e.cause ?: e
-                    failures += "segment $index: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}"
-                    log("Segment $index exhausted retries: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}; other workers will continue.")
+                    val failedIndex = track.segments.indices.firstOrNull { completed[it] == null && !File(workDir, "${track.name.lowercase(Locale.US)}-${it.toString().padStart(5, '0')}.part").exists() } ?: -1
+                    failures += "segment $failedIndex: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}"
+                    log("A segment exhausted retries: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}; remaining workers will continue.")
                 }
             }
             if (failures.isNotEmpty()) {
@@ -78,11 +89,7 @@ class DashFetcher(
                     checkCancelled()
                     val part = partOrNull ?: error("Segment $i completed without an output file.")
                     part.inputStream().use { it.copyTo(out) }
-                    bytes += part.length()
                     part.delete()
-                    progress(track.name, i + 1, track.segments.size, bytes)
-                    if (i == 0 || (i + 1) % 25 == 0 || i + 1 == track.segments.size)
-                        log("${track.name}: ${i + 1}/${track.segments.size} segments · ${String.format(Locale.US, "%.2f MB", bytes / 1_000_000.0)}")
                 }
             }
         } catch (e: Exception) {
