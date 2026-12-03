@@ -77,6 +77,15 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(receiver, filter)
         receiverRegistered = true
+        // Refresh from disk whenever the activity returns from the background; broadcasts
+        // sent while the UI was stopped are therefore not lost from the visible session log.
+        runCatching {
+            val saved = File(filesDir, "download-session.log")
+            if (saved.exists()) {
+                logView.text = saved.readText().takeLast(60_000)
+                logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
     }
 
     override fun onStop() {
