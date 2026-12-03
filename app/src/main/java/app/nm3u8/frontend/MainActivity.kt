@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Build
@@ -14,6 +15,8 @@ import android.text.InputType
 import android.view.Gravity
 import android.widget.*
 import java.io.File
+import java.io.FileInputStream
+import java.io.RandomAccessFile
 
 /** Small UI for the native DASH fetch -> Bento4 decrypt pipeline. */
 class MainActivity : Activity() {
@@ -28,6 +31,8 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var progressText: TextView
     private var receiverRegistered = false
+    private val ioThread = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val CREATE_LOG_FILE = 4102
     private val bg = 0xFF282A36.toInt()
     private val panel = 0xFF44475A.toInt()
     private val fg = 0xFFF8F8F2.toInt()
@@ -196,13 +201,30 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF191A21.toInt())
         }
         body.addView(logScroll, LinearLayout.LayoutParams(-1, dp(280)))
+        // The log panel is nested inside the page ScrollView. Prevent the outer
+        // ScrollView from stealing vertical gestures while the user scrolls logs.
+        logScroll.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN,
+                android.view.MotionEvent.ACTION_MOVE -> view.parent?.requestDisallowInterceptTouchEvent(true)
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> view.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
         body.addView(Button(this).apply {
-            text = "Copy full session logs"
+            text = "Copy recent logs"
+            setOnClickListener { copyRecentLogs() }
+        }, LinearLayout.LayoutParams(-1, dp(48)))
+        body.addView(Button(this).apply {
+            text = "Export FULL session log"
             setOnClickListener {
-                val saved = runCatching { File(filesDir, "download-session.log").readText() }.getOrDefault(logView.text.toString())
-                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Download logs", saved))
-                Toast.makeText(this@MainActivity, "Session logs copied", Toast.LENGTH_SHORT).show()
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TITLE, "DASH-session-log.txt")
+                }
+                startActivityForResult(intent, CREATE_LOG_FILE)
             }
         }, LinearLayout.LayoutParams(-1, dp(48)))
         setContentView(page)
@@ -211,6 +233,65 @@ class MainActivity : Activity() {
             if (saved.exists()) {
                 logView.text = saved.readText()
                 logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
+    }
+
+    @Deprecated("Use the document picker result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == CREATE_LOG_FILE && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            ioThread.execute {
+                try {
+                    val source = File(filesDir, "download-session.log")
+                    check(source.isFile) { "No saved session log exists." }
+                    contentResolver.openOutputStream(uri, "wt").use { output ->
+                        checkNotNull(output) { "Could not open the selected destination." }
+                        FileInputStream(source).use { input -> input.copyTo(output) }
+                    }
+                    runOnUiThread {
+                        Toast.makeText(this, "Full session log exported.", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Log export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    // Clipboard payloads are Binder transactions. Sending a multi-megabyte log
+    // can crash the app, so clipboard copy is intentionally limited; use Export
+    // FULL session log to save every byte.
+    private fun copyRecentLogs() {
+        ioThread.execute {
+            try {
+                val source = File(filesDir, "download-session.log")
+                check(source.isFile) { "No saved session log exists." }
+                val bytes = RandomAccessFile(source, "r").use { file ->
+                    val length = file.length()
+                    val count = minOf(length, 32L * 1024L).toInt()
+                    val buffer = ByteArray(count)
+                    file.seek(length - count)
+                    file.readFully(buffer)
+                    buffer
+                }
+                val recent = String(bytes, Charsets.UTF_8)
+                runOnUiThread {
+                    try {
+                        val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Recent DASH logs", recent))
+                        Toast.makeText(this, "Recent logs copied (last 32 KB). Export the full log for everything.", Toast.LENGTH_LONG).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "Clipboard copy failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Could not read logs: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
