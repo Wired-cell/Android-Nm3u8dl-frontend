@@ -89,7 +89,6 @@ jobs:
           NS = "{urn:mpeg:dash:schema:mpd:2011}"
           MPD_URL = os.environ["VIDEO_URL"]
           MAX_HEIGHT = int(os.environ["MAX_HEIGHT"])
-          UA = "Mozilla/5.0 (compatible; DASH-segment-test/2.0)"
 
           def local_name(tag):
               return tag.rsplit("}", 1)[-1]
@@ -190,10 +189,10 @@ jobs:
               temporary = output + ".part"
               command = [
                   "curl", "--location", "--silent", "--show-error",
-                  "--fail", "--retry", "2", "--retry-all-errors",
+                  "--fail", "--retry", "2",
                   "--connect-timeout", "20", "--max-time", "180",
-                  "--user-agent", UA, "--output", temporary,
-                  "--write-out", "%{http_code}", url
+                  "--output", temporary,
+                  "--write-out", "%{http_code} %{content_type} %{size_download}", url
               ]
               import subprocess
               result = subprocess.run(command, text=True, capture_output=True)
@@ -202,7 +201,7 @@ jobs:
                       os.remove(temporary)
                   except FileNotFoundError:
                       pass
-                  status = result.stdout.strip() or "no HTTP status"
+                  status = result.stdout.strip() or "no HTTP status/content-type/size"
                   detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "curl request failed"
                   raise RuntimeError(f"FAILED {label}: HTTP {status}; {detail}; FULL PATH: {full_path}")
               if not os.path.exists(temporary) or os.path.getsize(temporary) == 0:
@@ -214,7 +213,7 @@ jobs:
                           break
                       stream.write(block)
               os.remove(temporary)
-              print(f"SUCCESS {label}: {full_path} ({os.path.getsize(output)} bytes accumulated)", flush=True)
+              print(f"SUCCESS {label}: {full_path}; curl response={result.stdout.strip()}; accumulated={os.path.getsize(output)} bytes", flush=True)
 
           root = ET.parse("mpd.xml").getroot()
           total_duration = parse_duration(root.get("mediaPresentationDuration"))
