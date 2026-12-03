@@ -28,7 +28,7 @@ class DashFetcher(
     private val query = URI(mpdUrl).rawQuery.orEmpty()
     data class Segment(val url: String)
     data class Rep(val base: String, val node: Element, val adaptation: Element, val height: Int, val bandwidth: Long)
-    data class Track(val name: String, val segments: List<Segment>, val height: Int, val bandwidth: Long)
+    data class Track(val name: String, val initialization: Segment?, val segments: List<Segment>, val height: Int, val bandwidth: Long)
 
     fun cancel() { cancelled = true; active.forEach { it.disconnect() } }
 
@@ -38,20 +38,40 @@ class DashFetcher(
         val video = tracks.firstOrNull { it.name == "Video" } ?: error("No video track found.")
         val audio = tracks.firstOrNull { it.name == "Audio" } ?: error("No audio track found in MPD.")
         log("Selected video ${video.height}p (${video.bandwidth / 1000} Kbps), audio ${audio.bandwidth / 1000} Kbps.")
+        logPlan(video)
+        logPlan(audio)
         val v = downloadTrack(video, File(workDir, "encrypted-video.mp4"))
         val a = downloadTrack(audio, File(workDir, "encrypted-audio.mp4"))
         return v to a
     }
 
+    private fun logPlan(track: Track) {
+        log("PLAN ${track.name.uppercase(Locale.US)} representation: height=${track.height} bandwidth=${track.bandwidth}")
+        track.initialization?.let { log("PLAN ${track.name.uppercase(Locale.US)} INITIALIZATION: ${safePath(it.url)}") }
+        log("PLAN ${track.name.uppercase(Locale.US)} media segments: ${track.segments.size}")
+        track.segments.forEachIndexed { index, segment ->
+            log("PLAN ${track.name.uppercase(Locale.US)} SEGMENT ${index + 1}/${track.segments.size}: ${safePath(segment.url)}")
+        }
+    }
+
     private fun downloadTrack(track: Track, output: File): File {
         output.delete()
+        val initFile = track.initialization?.let { init ->
+            val file = File(workDir, "${track.name.lowercase(Locale.US)}-init.part")
+            fetchFile(init.url, file, "${track.name} initialization")
+            file
+        }
         val pool = Executors.newFixedThreadPool(parallelism)
         val completion = ExecutorCompletionService<Pair<Int, File>>(pool)
         val parts = track.segments.mapIndexed { index, segment ->
             completion.submit(Callable {
                 checkCancelled()
                 val part = File(workDir, "${track.name.lowercase(Locale.US)}-${index.toString().padStart(5, '0')}.part")
-                fetchFile(segment.url, part)
+                try {
+                    fetchFile(segment.url, part, "${track.name} segment ${index + 1}/${track.segments.size}")
+                } catch (e: Exception) {
+                    throw IllegalStateException("${track.name} segment ${index + 1}/${track.segments.size} failed at ${safePath(segment.url)}: ${e.message ?: e.javaClass.simpleName}", e)
+                }
                 index to part
             })
         }
@@ -84,6 +104,7 @@ class DashFetcher(
                 throw IllegalStateException("${failures.size} segment(s) failed after retries. First failure: ${failures.first()}")
             }
             FileOutputStream(output).use { out ->
+                initFile?.let { init -> init.inputStream().use { it.copyTo(out) }; init.delete() }
                 completed.forEachIndexed { i, partOrNull ->
                     checkCancelled()
                     val part = partOrNull ?: error("Segment $i completed without an output file.")
@@ -157,7 +178,7 @@ class DashFetcher(
                 val nested = resolve(selected.base, 1)
                 return nested.first { it.name == kind }
             }
-            return Track(kind, listOf(Segment(selected.base)), selected.height, selected.bandwidth)
+            return Track(kind, null, listOf(Segment(selected.base)), selected.height, selected.bandwidth)
         }
         fun attr(name: String, default: String = ""): String =
             own?.getAttribute(name)?.takeIf { it.isNotBlank() } ?: parent?.getAttribute(name)?.takeIf { it.isNotBlank() } ?: default
@@ -196,14 +217,14 @@ class DashFetcher(
             if (count > MAX_SEGMENTS) error("Manifest exceeds $MAX_SEGMENTS segments.")
             repeat(count) { i -> pairs += (first + i) to (i.toLong() * d) }
         }
-        val result = ArrayList<Segment>(pairs.size + 1)
-        if (init.isNotBlank()) result += Segment(resolveUrl(selected.base, replaceTemplate(init, id, bw, null, null)))
+        val initialization = if (init.isNotBlank()) Segment(resolveUrl(selected.base, replaceTemplate(init, id, bw, null, null))) else null
+        val result = ArrayList<Segment>(pairs.size)
         pairs.forEach { (number, time) ->
             val path = replaceTemplate(media, id, bw, number, time)
             if (path.contains('$')) error("Unresolved DASH template placeholder: $path")
             result += Segment(resolveUrl(selected.base, path))
         }
-        return Track(kind, result, selected.height, selected.bandwidth)
+        return Track(kind, initialization, result, selected.height, selected.bandwidth)
     }
 
     private fun replaceTemplate(value: String, id: String, bw: String, number: Long?, time: Long?): String {
@@ -238,7 +259,9 @@ class DashFetcher(
         }
         throw IllegalStateException("MPD fetch failed after retries: ${last?.message}", last)
     }
-    private fun fetchFile(url: String, file: File) {
+    private class HttpStatusException(val status: Int, message: String) : java.io.IOException(message)
+
+    private fun fetchFile(url: String, file: File, label: String) {
         var last: Exception? = null
         var wait = 1000L
         repeat(RETRIES) { attempt ->
@@ -246,40 +269,65 @@ class DashFetcher(
             file.delete()
             var c: HttpURLConnection? = null
             try {
+                log("REQUEST $label: GET ${safePath(url)} (attempt ${attempt + 1}/$RETRIES)")
                 c = open(url)
                 active.add(c)
                 val status = c.responseCode
+                val contentType = c.contentType ?: "unknown"
+                val declaredBytes = c.contentLengthLong
                 if (status !in 200..299) {
-                    val reason = "HTTP $status ${c.responseMessage ?: "request rejected"}"
-                    throw java.io.IOException(reason)
+                    log("HTTP ERROR $label: status=$status message=${c.responseMessage ?: "request rejected"} content-type=$contentType declared-bytes=$declaredBytes path=${safePath(url)}")
+                    throw HttpStatusException(status, "HTTP $status ${c.responseMessage ?: "request rejected"}; content-type=$contentType; path=${safePath(url)}")
                 }
-                c.inputStream.use { input -> FileOutputStream(file).use { input.copyTo(it, 64 * 1024) } }
-                if (file.length() > 0L) return
-                throw java.io.IOException("Empty segment response (HTTP $status)")
+                var received = 0L
+                c.inputStream.use { input -> FileOutputStream(file).use { out ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancelled()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        received += n
+                    }
+                } }
+                if (received > 0L) {
+                    log("HTTP OK $label: status=$status content-type=$contentType bytes=$received declared-bytes=$declaredBytes path=${safePath(url)}")
+                    return
+                }
+                throw java.io.IOException("Empty response; HTTP $status content-type=$contentType path=${safePath(url)}")
             } catch (e: InterruptedException) {
                 file.delete()
                 Thread.currentThread().interrupt()
                 throw e
             } catch (e: Exception) {
                 file.delete()
-                // Never turn executor shutdown/user cancellation into another network retry.
                 if (cancelled || Thread.currentThread().isInterrupted) {
                     Thread.currentThread().interrupt()
                     throw InterruptedException("Segment request interrupted")
                 }
                 last = e
+                val permanentHttp = e is HttpStatusException && e.status in 400..499 && e.status != 408 && e.status != 429
                 val reason = "${e.javaClass.simpleName}: ${e.message ?: "no details"}"
+                if (permanentHttp) {
+                    log("NOT RETRYING $label: $reason")
+                    throw e
+                }
                 if (attempt < RETRIES - 1) {
-                    log("Segment retry ${attempt + 1}/${RETRIES - 1} in ${wait / 1000}s ($reason)")
+                    log("RETRY $label ${attempt + 1}/${RETRIES - 1} in ${wait / 1000}s: $reason")
                     pause(wait)
                     wait = (wait * 2).coerceAtMost(16_000L)
                 } else {
-                    log("Segment failed after $RETRIES attempts ($reason)")
+                    log("FAILED $label after $RETRIES attempts: $reason")
                 }
             } finally { c?.let { active.remove(it); it.disconnect() } }
         }
-        throw IllegalStateException("Segment fetch failed after $RETRIES attempts: ${last?.javaClass?.simpleName}: ${last?.message ?: "no details"}", last)
+        throw IllegalStateException("$label failed after $RETRIES attempts: ${last?.javaClass?.simpleName}: ${last?.message ?: "no details"}", last)
     }
+
+    private fun safePath(value: String): String = try {
+        val u = URI(value)
+        "${u.scheme}://${u.host}${u.rawPath.orEmpty()}"
+    } catch (_: Exception) { "[URL path unavailable]" }
     private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 30_000; readTimeout = 90_000; instanceFollowRedirects = true
         requestMethod = "GET"; setRequestProperty("User-Agent", "Mozilla/5.0"); setRequestProperty("Accept", "*/*")
