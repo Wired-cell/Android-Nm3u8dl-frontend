@@ -196,6 +196,13 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(-1, dp(48)))
         setContentView(page)
+        runCatching {
+            val saved = File(filesDir, "download-session.log")
+            if (saved.exists()) {
+                logView.text = saved.readText().takeLast(60_000)
+                logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+            }
+        }
     }
 
     private fun field(parent: LinearLayout, label: String, hintText: String): EditText {
