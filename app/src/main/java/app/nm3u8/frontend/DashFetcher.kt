@@ -65,7 +65,7 @@ class DashFetcher(
         val duration = duration(root.getAttribute("mediaPresentationDuration"))
         val reps = mutableListOf<Rep>()
         for (period in root.children("Period")) {
-            val periodBase = resolveUrl(url, period.childText("BaseURL"))
+            val periodBase = resolveUrl(URI(url).resolve(".").toString(), period.childText("BaseURL"))
             for (adaptation in period.children("AdaptationSet")) {
                 val type = (adaptation.getAttribute("contentType") + " " + adaptation.getAttribute("mimeType")).lowercase(Locale.US)
                 val adaptationBase = resolveUrl(periodBase, adaptation.childText("BaseURL"))
