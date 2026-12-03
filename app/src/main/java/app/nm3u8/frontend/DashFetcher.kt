@@ -139,16 +139,17 @@ class DashFetcher(
     }
 
     private fun replaceTemplate(value: String, id: String, bw: String, number: Long?, time: Long?): String {
-        var out = value.replace("\u0024RepresentationID\u0024", id).replace("\u0024Bandwidth\u0024", bw)
-        if (number != null) out = Regex("\\u0024Number(?:%0(\\d+)d)?\\u0024").replace(out) {
+        val dollar = 36.toChar().toString()
+        var out = value.replace(dollar + "RepresentationID" + dollar, id)
+            .replace(dollar + "Bandwidth" + dollar, bw)
+        if (number != null) out = Regex(Regex.escape(dollar) + "Number(?:%0(\\d+)d)?" + Regex.escape(dollar)).replace(out) {
             number.toString().padStart(it.groupValues[1].toIntOrNull() ?: 0, '0')
         }
-        if (time != null) out = Regex("\\u0024Time(?:%0(\\d+)d)?\\u0024").replace(out) {
+        if (time != null) out = Regex(Regex.escape(dollar) + "Time(?:%0(\\d+)d)?" + Regex.escape(dollar)).replace(out) {
             time.toString().padStart(it.groupValues[1].toIntOrNull() ?: 0, '0')
         }
         return out
     }
-
     private fun resolveUrl(base: String, reference: String): String {
         if (reference.isBlank()) return base
         val resolved = URI(base).resolve(reference).toString()
