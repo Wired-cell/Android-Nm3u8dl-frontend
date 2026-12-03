@@ -43,8 +43,9 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4101)
         }
         val decryptor = File(applicationInfo.nativeLibraryDir, "libmp4decrypt.so")
-        start.isEnabled = decryptor.canExecute()
-        appendLog(if (decryptor.canExecute()) "Bento4 mp4decrypt ready." else "Bento4 executable missing. Install a successful APK build.")
+        val muxer = File(applicationInfo.nativeLibraryDir, "libmp4mux.so")
+        start.isEnabled = decryptor.canExecute() && muxer.canExecute()
+        appendLog(if (start.isEnabled) "Bento4 mp4decrypt and mp4mux ready." else "Bento4 tools missing. Install a successful APK build.")
     }
 
     private val receiver = object : BroadcastReceiver() {
@@ -125,7 +126,7 @@ class MainActivity : Activity() {
         }
         body.addView(quality, LinearLayout.LayoutParams(-1, dp(48)))
         body.addView(TextView(this).apply {
-            text = "Downloads one video representation only. It fetches the initialization segment and media segments sequentially, then decrypts the assembled MP4. No audio, FFmpeg, .NET engine, or frame extraction."
+            text = "Downloads video and audio, decrypts both tracks, and combines them into a single MP4."
             textSize = 12f
             setTextColor(0xFFBFBFBF.toInt())
             setPadding(0, dp(8), 0, dp(14))
