@@ -236,6 +236,10 @@ jobs:
           if "video" not in chosen or "audio" not in chosen:
               raise RuntimeError("Could not select both audio and video representations from the MPD")
 
+          # Resolve and print every full request path for BOTH tracks before making
+          # the first media request. A failing init request therefore cannot hide
+          # the planned numbered segment URLs later in the workflow.
+          plans = {}
           for kind in ("video", "audio"):
               period, adaptation, rep = chosen[kind]
               template = resolve_template(period, adaptation, rep)
@@ -247,13 +251,25 @@ jobs:
               pair_by_number = dict(pairs)
               base = resolve_base(period, adaptation, rep)
               init_url = media_url(base, init_pattern)
+              plans[kind] = (period, adaptation, rep, template, init_pattern, media_pattern,
+                             pairs, first_number, last_number, pair_by_number, base, init_url)
+              print(f"PLAN {kind.upper()} representation={rep.get('id')} height={rep.get('height', 'audio')}", flush=True)
+              print(f"PLAN {kind.upper()} segment numbers: first={first_number}, final={last_number}, total={len(pairs)}", flush=True)
+              print(f"PLAN {kind.upper()} initialization: {safe_full_path(init_url)}", flush=True)
+              for number, time_value in pairs:
+                  relative = expand(media_pattern, rep, number, time_value)
+                  planned_url = media_url(base, relative)
+                  print(f"PLAN {kind.upper()} SEGMENT {number}/{last_number}: {safe_full_path(planned_url)}", flush=True)
+
+          for kind in ("video", "audio"):
+              (period, adaptation, rep, template, init_pattern, media_pattern,
+               pairs, first_number, last_number, pair_by_number, base, init_url) = plans[kind]
               output = kind + "_encrypted.mp4"
               if os.path.exists(output):
                   os.remove(output)
 
               print(f"{kind.upper()} representation={rep.get('id')} height={rep.get('height', 'audio')}", flush=True)
               print(f"{kind.upper()} segment-number range: first={first_number}, final={last_number}, total={len(pairs)}", flush=True)
-              print(f"{kind.upper()} initialization full path: {safe_full_path(init_url)}", flush=True)
               fetch(init_url, kind + " initialization", output)
 
               print(f"{kind.upper()} download loop: {first_number} through {last_number}", flush=True)
