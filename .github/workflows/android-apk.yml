@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build minimal Android DASH video downloader
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,157 +29,13 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Download upstream Android Bionic ARM64 engine
+      - name: Build only Bento4 mp4decrypt for Android ARM64
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="v0.6.0-beta"
-          ASSET="N_m3u8DL-RE_v0.6.0-beta_android-bionic-arm64_20260629.tar.gz"
-          URL="https://github.com/nilaoda/N_m3u8DL-RE/releases/download/${VERSION}/${ASSET}"
-          mkdir -p app/src/main/assets/native app/src/main/jniLibs/arm64-v8a .native-unpack
-          curl --fail --location --retry 3 --retry-all-errors "${URL}" -o /tmp/nm3u8dl-android-arm64.tar.gz
-          tar -xzf /tmp/nm3u8dl-android-arm64.tar.gz -C .native-unpack
-          BINARY="$(find .native-unpack -type f -name 'N_m3u8DL-RE' -print -quit)"
-          if [ -z "${BINARY}" ]; then
-            echo "The upstream ARM64 archive did not contain N_m3u8DL-RE"
-            tar -tzf /tmp/nm3u8dl-android-arm64.tar.gz | head -100
-            exit 1
-          fi
-          cp "${BINARY}" app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so
-          cp -a "$(dirname "${BINARY}")"/. app/src/main/assets/native/
-          rm -f app/src/main/assets/native/N_m3u8DL-RE
-          echo "Bundled executable:"
-          ls -l app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so
-          file app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so
-
-      - name: Build Android ARM64 OpenSSL runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export ANDROID_NDK_ROOT="$NDK"
-          export PATH="$TOOLCHAIN:$PATH"
-          mkdir -p .openssl-src app/src/main/assets/native
-          curl --fail --location --retry 3 --retry-all-errors https://www.openssl.org/source/openssl-3.3.3.tar.gz -o /tmp/openssl.tar.gz
-          tar -xzf /tmp/openssl.tar.gz -C .openssl-src --strip-components=1
-          cd .openssl-src
-          ./Configure android-arm64 -D__ANDROID_API__=29 --prefix="$GITHUB_WORKSPACE/.openssl-install" shared
-          make -j2
-          make install_sw
-          cd "$GITHUB_WORKSPACE"
-          SSL_LIB="$(find .openssl-install -type f -name 'libssl.so*' | head -n 1)"
-          CRYPTO_LIB="$(find .openssl-install -type f -name 'libcrypto.so*' | head -n 1)"
-          test -n "$SSL_LIB"
-          test -n "$CRYPTO_LIB"
-          # The .NET NativeAOT executable resolves OpenSSL through LD_LIBRARY_PATH.
-          # That path is the app-private files/native directory, populated from assets/native.
-          install -m 644 "$SSL_LIB" app/src/main/assets/native/libssl.so
-          install -m 644 "$SSL_LIB" app/src/main/assets/native/libssl.so.3
-          install -m 644 "$CRYPTO_LIB" app/src/main/assets/native/libcrypto.so
-          install -m 644 "$CRYPTO_LIB" app/src/main/assets/native/libcrypto.so.3
-          readelf -h app/src/main/assets/native/libssl.so | grep -q 'AArch64'
-          readelf -h app/src/main/assets/native/libcrypto.so | grep -q 'AArch64'
-          readelf -d app/src/main/assets/native/libssl.so | grep -E 'SONAME.*libssl'
-          readelf -d app/src/main/assets/native/libcrypto.so | grep -E 'SONAME.*libcrypto'
-          ls -lh app/src/main/assets/native/libssl.so* app/src/main/assets/native/libcrypto.so*
-
-      - name: Build Android ARM64 OpenSSL loader smoke test
-        shell: bash
-        run: |
-          set -euo pipefail
-          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          "$CLANG" app/src/main/cpp/openssl_probe.c -o app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so -ldl
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so
-          readelf -h app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so | grep -q 'AArch64'
-          ls -lh app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so
-
-      - name: Download static Android ARM64 FFmpeg
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="9.0.2"
-          URL="https://github.com/Tyrrrz/FFmpegBin/releases/download/${VERSION}/ffmpeg-android-arm64.zip"
-          EXPECTED_SHA256="5557b6538846b73f95f28ae8a3b2b19499d5d5f42021ce2458f5c7add553b6fe"
-          mkdir -p .ffmpeg-unpack
-          curl --fail --location --retry 3 --retry-all-errors "${URL}" -o /tmp/ffmpeg-android-arm64.zip
-          echo "${EXPECTED_SHA256}  /tmp/ffmpeg-android-arm64.zip" | sha256sum --check
-          unzip -q /tmp/ffmpeg-android-arm64.zip -d .ffmpeg-unpack
-          FFMPEG="$(find .ffmpeg-unpack -type f -name ffmpeg -print -quit)"
-          if [ -z "${FFMPEG}" ]; then
-            echo "The Android ARM64 FFmpeg archive did not contain an ffmpeg executable"
-            find .ffmpeg-unpack -maxdepth 4 -type f -print
-            exit 1
-          fi
-          install -m 755 "${FFMPEG}" app/src/main/jniLibs/arm64-v8a/libffmpeg.so
-          # FFmpegBin's Android ARM64 executable is dynamically linked against
-          # libc++_shared.so. Ship the matching NDK runtime beside it so bionic
-          # can resolve the dependency when ProcessBuilder launches the binary.
-          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          CXX_RUNTIME="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-          test -s "$CXX_RUNTIME"
-          install -m 755 "$CXX_RUNTIME" app/src/main/jniLibs/arm64-v8a/libc++_shared.so
-          readelf -h app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep -q 'AArch64'
-          readelf -d app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep -q 'libc++_shared.so'
-          readelf -h app/src/main/jniLibs/arm64-v8a/libc++_shared.so | grep -q 'AArch64'
-          readelf -d app/src/main/jniLibs/arm64-v8a/libc++_shared.so | grep -E 'SONAME.*libc\+\+_shared.so'
-          ls -lh app/src/main/jniLibs/arm64-v8a/libffmpeg.so app/src/main/jniLibs/arm64-v8a/libc++_shared.so
-
-      - name: Build isolated native tool launchers
-        shell: bash
-        run: |
-          set -euo pipefail
-          NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-          cat > /tmp/tool_launcher.c <<'EOF'
-          #define _GNU_SOURCE
-          #include <errno.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <unistd.h>
-          #ifndef TARGET_BINARY
-          #error TARGET_BINARY must be defined
-          #endif
-          int main(int argc, char **argv) {
-              char dir[4096], target[4096];
-              const char *slash = strrchr(argv[0], '/');
-              if (!slash) return 120;
-              size_t n = (size_t)(slash - argv[0]);
-              if (n == 0 || n >= sizeof(dir)) return 121;
-              memcpy(dir, argv[0], n);
-              dir[n] = '\0';
-              if (snprintf(target, sizeof(target), "%s/%s", dir, TARGET_BINARY) >= (int)sizeof(target)) return 122;
-              if (setenv("LD_LIBRARY_PATH", dir, 1) != 0) return 123;
-              argv[0] = target;
-              execv(target, argv);
-              fprintf(stderr, "execv %s failed: %s\n", target, strerror(errno));
-              return 127;
-          }
-          EOF
-          "$CLANG" -O2 -DTARGET_BINARY='"libffmpeg.so"' /tmp/tool_launcher.c -o app/src/main/jniLibs/arm64-v8a/libffmpeg-launcher.so
-          "$CLANG" -O2 -DTARGET_BINARY='"libmp4decrypt.so"' /tmp/tool_launcher.c -o app/src/main/jniLibs/arm64-v8a/libmp4decrypt-launcher.so
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libffmpeg-launcher.so app/src/main/jniLibs/arm64-v8a/libmp4decrypt-launcher.so
-          # Run the .NET engine under a real Android PTY so Spectre.Console
-          # detects an interactive terminal and emits its native live progress frames.
-          "$CLANG" -O2 -Wall -Wextra app/src/main/cpp/pty_runner.c -o app/src/main/jniLibs/arm64-v8a/libpty-runner.so
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libpty-runner.so
-          readelf -h app/src/main/jniLibs/arm64-v8a/libpty-runner.so | grep -q 'AArch64'
-          for f in app/src/main/jniLibs/arm64-v8a/libffmpeg-launcher.so app/src/main/jniLibs/arm64-v8a/libmp4decrypt-launcher.so; do
-            readelf -h "$f" | grep -q 'AArch64'
-            readelf -d "$f" | grep -q 'NEEDED.*libc.so'
-          done
-
-      - name: Build Bento4 mp4decrypt for Android ARM64
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 https://github.com/axiomatic-systems/Bento4.git .bento4
           NDK="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           test -f "$NDK/build/cmake/android.toolchain.cmake"
+          git clone --depth 1 https://github.com/axiomatic-systems/Bento4.git .bento4
           cmake -S .bento4 -B .bento4/build-android \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -188,60 +44,37 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_APPS=ON
           cmake --build .bento4/build-android --target mp4decrypt --parallel 2
-          MP4DECRYPT="$(find .bento4/build-android -type f -name mp4decrypt -print -quit)"
-          test -n "$MP4DECRYPT"
-          install -m 755 "$MP4DECRYPT" app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so
+          BIN="$(find .bento4/build-android -type f -name mp4decrypt -print -quit)"
+          test -n "$BIN"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          install -m 755 "$BIN" app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so
           readelf -h app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so | grep -q 'AArch64'
+          echo "Bento4 payload:"
           ls -lh app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so
-
-      - name: Verify Android ARM64 executable payload
-        run: |
-          test -s app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so
-          test -s app/src/main/assets/native/libssl.so
-          test -s app/src/main/assets/native/libssl.so.3
-          test -s app/src/main/assets/native/libcrypto.so
-          test -s app/src/main/assets/native/libcrypto.so.3
-          test -x app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so
-          readelf -h app/src/main/jniLibs/arm64-v8a/libopenssl-probe.so | grep -q 'AArch64'
-          readelf -h app/src/main/assets/native/libssl.so | grep -q 'AArch64'
-          readelf -h app/src/main/assets/native/libcrypto.so | grep -q 'AArch64'
-          readelf -h app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so | grep -E 'Class:|Machine:'
-          readelf -h app/src/main/jniLibs/arm64-v8a/libN_m3u8DL-RE.so | grep -q 'AArch64'
-          test -x app/src/main/jniLibs/arm64-v8a/libffmpeg.so
-          test -x app/src/main/jniLibs/arm64-v8a/libffmpeg-launcher.so
-          test -x app/src/main/jniLibs/arm64-v8a/libmp4decrypt-launcher.so
-          test -x app/src/main/jniLibs/arm64-v8a/libpty-runner.so
-          test -s 'app/src/main/jniLibs/arm64-v8a/libc++_shared.so'
-          readelf -h app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep -q 'AArch64'
-          readelf -h app/src/main/jniLibs/arm64-v8a/libc++_shared.so | grep -q 'AArch64'
-          readelf -d app/src/main/jniLibs/arm64-v8a/libffmpeg.so | grep -q 'libc++_shared.so'
-          test -x app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so
-          readelf -h app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so | grep -q 'AArch64'
+          readelf -d app/src/main/jniLibs/arm64-v8a/libmp4decrypt.so | grep NEEDED || true
 
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug
 
-      - name: Verify APK
+      - name: Verify minimal APK
+        shell: bash
         run: |
           set -euo pipefail
           APK=app/build/outputs/apk/debug/app-debug.apk
-          test -s "${APK}"
-          $ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/aapt dump badging "${APK}" | grep "package:"
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libN_m3u8DL-RE.so'
-          unzip -l "${APK}" | grep 'assets/native/libssl.so'
-          unzip -l "${APK}" | grep 'assets/native/libcrypto.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libopenssl-probe.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libffmpeg.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libffmpeg-launcher.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libmp4decrypt-launcher.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libc++_shared.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libmp4decrypt.so'
-          unzip -l "${APK}" | grep 'lib/arm64-v8a/libpty-runner.so'
+          test -s "$APK"
+          $ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/aapt dump badging "$APK" | grep 'package:'
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libmp4decrypt.so'
+          if unzip -l "$APK" | grep -E 'lib( N_m3u8DL|ffmpeg|ssl|crypto|pty-runner)|assets/native'; then
+            echo "Unexpected legacy runtime payload found in APK"
+            exit 1
+          fi
+          echo "APK size:"
+          ls -lh "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: N-m3u8DL-RE-Android-arm64-debug
+          name: DASH-Video-Downloader-Android-arm64
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
