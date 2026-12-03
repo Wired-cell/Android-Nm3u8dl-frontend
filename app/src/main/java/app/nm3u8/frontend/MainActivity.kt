@@ -20,6 +20,7 @@ class MainActivity : Activity() {
     private lateinit var urlField: EditText
     private lateinit var keyField: EditText
     private lateinit var quality: Spinner
+    private lateinit var parallelField: EditText
     private lateinit var start: Button
     private lateinit var stop: Button
     private lateinit var logView: TextView
@@ -99,7 +100,7 @@ class MainActivity : Activity() {
             setTextColor(fg)
         })
         body.addView(TextView(this).apply {
-            text = "MPD → VIDEO SEGMENTS → BENTO4 DECRYPT"
+            text = "DASH VIDEO + AUDIO → DECRYPT → MP4"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(purple)
@@ -125,6 +126,16 @@ class MainActivity : Activity() {
         body.addView(quality, LinearLayout.LayoutParams(-1, dp(48)))
         body.addView(TextView(this).apply {
             text = "Downloads one video representation only. It fetches the initialization segment and media segments sequentially, then decrypts the assembled MP4. No audio, FFmpeg, .NET engine, or frame extraction."
+            textSize = 12f
+            setTextColor(0xFFBFBFBF.toInt())
+            setPadding(0, dp(8), 0, dp(14))
+        })
+        parallelField = field(body, "Parallel segment downloads (1-16)", "4").apply {
+            setText("4")
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        body.addView(TextView(this).apply {
+            text = "Downloads selected video and best-bitrate audio tracks, decrypts both, then muxes them into one MP4."
             textSize = 12f
             setTextColor(0xFFBFBFBF.toInt())
             setPadding(0, dp(8), 0, dp(14))
@@ -175,6 +186,15 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF191A21.toInt())
         }
         body.addView(logScroll, LinearLayout.LayoutParams(-1, dp(280)))
+        body.addView(Button(this).apply {
+            text = "Copy full session logs"
+            setOnClickListener {
+                val saved = runCatching { File(filesDir, "download-session.log").readText() }.getOrDefault(logView.text.toString())
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Download logs", saved))
+                Toast.makeText(this@MainActivity, "Session logs copied", Toast.LENGTH_SHORT).show()
+            }
+        }, LinearLayout.LayoutParams(-1, dp(48)))
         setContentView(page)
     }
 
@@ -212,16 +232,22 @@ class MainActivity : Activity() {
         }
         val heights = listOf(240, 360, 480, 720, 1080, Int.MAX_VALUE)
         val height = heights[quality.selectedItemPosition.coerceIn(0, heights.lastIndex)]
+        val parallel = parallelField.text.toString().toIntOrNull()
+        if (parallel == null || parallel !in 1..16) {
+            appendLog("Parallel downloads must be a number from 1 to 16.")
+            return
+        }
         val intent = Intent(this, DownloadService::class.java)
             .putExtra(DownloadService.EXTRA_URL, url)
             .putExtra(DownloadService.EXTRA_KEY, key)
             .putExtra(DownloadService.EXTRA_HEIGHT, height)
+            .putExtra(DownloadService.EXTRA_PARALLEL, parallel)
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
         start.isEnabled = false
         stop.isEnabled = true
         progress.progress = 0
         progressText.text = "Starting…"
-        appendLog("Starting video-only DASH download…")
+        appendLog("Starting video + audio DASH download with $parallel parallel requests…")
     }
 
     private fun appendLog(line: String) {
