@@ -84,13 +84,7 @@ class MainActivity : Activity() {
         receiverRegistered = true
         // Refresh from disk whenever the activity returns from the background; broadcasts
         // sent while the UI was stopped are therefore not lost from the visible session log.
-        runCatching {
-            val saved = File(filesDir, "download-session.log")
-            if (saved.exists()) {
-                logView.text = saved.readText()
-                logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
-            }
-        }
+        loadLogPreview()
     }
 
     override fun onStop() {
@@ -228,13 +222,7 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(-1, dp(48)))
         setContentView(page)
-        runCatching {
-            val saved = File(filesDir, "download-session.log")
-            if (saved.exists()) {
-                logView.text = saved.readText()
-                logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
-            }
-        }
+        loadLogPreview()
     }
 
     @Deprecated("Use the document picker result API")
@@ -297,6 +285,30 @@ class MainActivity : Activity() {
         }
     }
 
+    // Keep the on-screen TextView bounded; the complete log remains on disk
+    // and can be exported without truncation.
+    private fun loadLogPreview() {
+        ioThread.execute {
+            try {
+                val source = File(filesDir, "download-session.log")
+                if (!source.isFile) return@execute
+                val preview = RandomAccessFile(source, "r").use { file ->
+                    val count = minOf(file.length(), 256L * 1024L).toInt()
+                    val bytes = ByteArray(count)
+                    file.seek(file.length() - count)
+                    file.readFully(bytes)
+                    String(bytes, Charsets.UTF_8).takeLast(MAX_VISIBLE_LOG_CHARS)
+                }
+                runOnUiThread {
+                    logView.text = preview
+                    logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { appendLog("Could not load saved log preview: ${e.message}") }
+            }
+        }
+    }
+
     private fun field(parent: LinearLayout, label: String, hintText: String): EditText {
         parent.addView(TextView(this).apply {
             text = label
@@ -354,8 +366,12 @@ class MainActivity : Activity() {
         val wasAtBottom = logScroll.childCount == 0 ||
             (logScroll.getChildAt(0).bottom - (logScroll.height + logScroll.scrollY) < dp(24))
         logView.append("\n" + clean)
+        if (logView.length() > MAX_VISIBLE_LOG_CHARS) {
+            logView.text = logView.text.toString().takeLast(MAX_VISIBLE_LOG_CHARS)
+        }
         if (wasAtBottom) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
+    private val MAX_VISIBLE_LOG_CHARS = 256 * 1024
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 }
