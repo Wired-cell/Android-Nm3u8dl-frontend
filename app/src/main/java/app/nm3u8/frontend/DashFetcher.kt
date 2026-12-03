@@ -55,10 +55,28 @@ class DashFetcher(
         }
         var bytes = 0L
         try {
-            FileOutputStream(output).use { out ->
-                parts.forEachIndexed { i, future ->
-                    checkCancelled()
+            // Drain every future before failing the track. A single exhausted segment
+            // must not cancel unrelated requests that are still retrying/downloading.
+            val completed = arrayOfNulls<File>(parts.size)
+            val failures = mutableListOf<String>()
+            parts.forEachIndexed { index, future ->
+                checkCancelled()
+                try {
                     val (_, part) = future.get()
+                    completed[index] = part
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    val cause = e.cause ?: e
+                    failures += "segment $index: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}"
+                    log("Segment $index exhausted retries: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}; other workers will continue.")
+                }
+            }
+            if (failures.isNotEmpty()) {
+                throw IllegalStateException("${failures.size} segment(s) failed after retries. First failure: ${failures.first()}")
+            }
+            FileOutputStream(output).use { out ->
+                completed.forEachIndexed { i, partOrNull ->
+                    checkCancelled()
+                    val part = partOrNull ?: error("Segment $i completed without an output file.")
                     part.inputStream().use { it.copyTo(out) }
                     bytes += part.length()
                     part.delete()
@@ -68,12 +86,15 @@ class DashFetcher(
                 }
             }
         } catch (e: Exception) {
-            parts.forEach { it.cancel(true) }
+            // Only an explicit user/service cancellation interrupts the whole pool.
+            if (e is InterruptedException || cancelled) {
+                parts.forEach { it.cancel(true) }
+                active.forEach { it.disconnect() }
+            }
             output.delete()
             throw e
         } finally {
             pool.shutdownNow()
-            File(workDir, track.name.lowercase(Locale.US)).listFiles()?.forEach { it.delete() }
         }
         if (bytes < 10_000L) error("${track.name} output suspiciously small: $bytes bytes.")
         log("${track.name} encrypted track assembled: $bytes bytes")
@@ -221,16 +242,37 @@ class DashFetcher(
             try {
                 c = open(url)
                 active.add(c)
+                val status = c.responseCode
+                if (status !in 200..299) {
+                    val reason = "HTTP $status ${c.responseMessage ?: "request rejected"}"
+                    throw java.io.IOException(reason)
+                }
                 c.inputStream.use { input -> FileOutputStream(file).use { input.copyTo(it, 64 * 1024) } }
                 if (file.length() > 0L) return
-                error("Empty segment response")
+                throw java.io.IOException("Empty segment response (HTTP $status)")
+            } catch (e: InterruptedException) {
+                file.delete()
+                Thread.currentThread().interrupt()
+                throw e
             } catch (e: Exception) {
+                file.delete()
+                // Never turn executor shutdown/user cancellation into another network retry.
+                if (cancelled || Thread.currentThread().isInterrupted) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedException("Segment request interrupted")
+                }
                 last = e
-                if (e.message.orEmpty().contains(Regex("403|404|410")) && attempt >= 1) throw IllegalStateException("Segment rejected; signed URL may have expired: ${e.message}", e)
-                if (attempt < RETRIES - 1) { log("Retrying segment in ${wait / 1000}s: ${e.message}"); pause(wait); wait *= 2 }
+                val reason = "${e.javaClass.simpleName}: ${e.message ?: "no details"}"
+                if (attempt < RETRIES - 1) {
+                    log("Segment retry ${attempt + 1}/${RETRIES - 1} in ${wait / 1000}s ($reason)")
+                    pause(wait)
+                    wait = (wait * 2).coerceAtMost(16_000L)
+                } else {
+                    log("Segment failed after $RETRIES attempts ($reason)")
+                }
             } finally { c?.let { active.remove(it); it.disconnect() } }
         }
-        throw IllegalStateException("Segment fetch failed after retries: ${last?.message}", last)
+        throw IllegalStateException("Segment fetch failed after $RETRIES attempts: ${last?.javaClass?.simpleName}: ${last?.message ?: "no details"}", last)
     }
     private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 30_000; readTimeout = 90_000; instanceFollowRedirects = true
