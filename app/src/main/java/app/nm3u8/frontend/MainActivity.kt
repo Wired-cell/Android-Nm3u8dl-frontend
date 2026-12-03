@@ -246,8 +246,9 @@ class MainActivity : Activity() {
                 try {
                     val source = File(filesDir, "download-session.log")
                     check(source.isFile) { "No saved session log exists." }
-                    contentResolver.openOutputStream(uri, "wt").use { output ->
-                        checkNotNull(output) { "Could not open the selected destination." }
+                    val destination = contentResolver.openOutputStream(uri, "wt")
+                        ?: throw IllegalStateException("Could not open the selected destination.")
+                    destination.use { output ->
                         FileInputStream(source).use { input -> input.copyTo(output) }
                     }
                     runOnUiThread {
