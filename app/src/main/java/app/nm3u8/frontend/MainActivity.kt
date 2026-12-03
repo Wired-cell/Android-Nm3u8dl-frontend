@@ -225,7 +225,7 @@ class MainActivity : Activity() {
     }
 
     private fun appendLog(line: String) {
-        val clean = line.replace(Regex("([?&](?:Signature|Policy|Key-Pair-Id)=)[^&\\s]+", RegexOption.IGNORE_CASE), "$1[REDACTED]")
+        val clean = line.replace(Regex("([?&](?:Signature|Policy|Key-Pair-Id)=)[^&\\s]+", RegexOption.IGNORE_CASE), "\\$1[REDACTED]")
         val wasAtBottom = logScroll.childCount == 0 ||
             (logScroll.getChildAt(0).bottom - (logScroll.height + logScroll.scrollY) < dp(24))
         logView.append("\n" + clean)
