@@ -76,8 +76,7 @@ class DashFetcher(
                 } catch (e: java.util.concurrent.ExecutionException) {
                     if (cancelled) throw InterruptedException("Download stopped by user.")
                     val cause = e.cause ?: e
-                    val failedIndex = track.segments.indices.firstOrNull { completed[it] == null && !File(workDir, "${track.name.lowercase(Locale.US)}-${it.toString().padStart(5, '0')}.part").exists() } ?: -1
-                    failures += "segment $failedIndex: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}"
+                    failures += "segment request: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}"
                     log("A segment exhausted retries: ${cause.javaClass.simpleName}: ${cause.message ?: "no details"}; remaining workers will continue.")
                 }
             }
