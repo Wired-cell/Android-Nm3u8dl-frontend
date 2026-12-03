@@ -97,6 +97,7 @@ class DownloadService : Service() {
         } catch (e: InterruptedException) {
             finish("Download stopped.", false)
         } catch (e: Exception) {
+            logException("DOWNLOAD FAILURE", e)
             finish("Download failed: " + (e.message ?: e.javaClass.simpleName), false)
         } finally {
             fetcher = null
@@ -144,8 +145,24 @@ class DownloadService : Service() {
         } catch (e: Exception) { contentResolver.delete(uri, null, null); throw e }
     }
 
-    private fun redact(line: String) = line.replace(
-        Regex("([?&](?:Signature|Policy|Key-Pair-Id)=)[^&\\s]+", RegexOption.IGNORE_CASE), "$1[REDACTED]")
+    private fun redact(line: String): String {
+        var safe = line.replace(
+            Regex("(https?://[^\\s?#]+)\\?[^\\s#]+", RegexOption.IGNORE_CASE), "$1?[QUERY REDACTED]")
+        safe = safe.replace(
+            Regex("([?&](?:Signature|Policy|Key-Pair-Id|token|auth|jwt)=)[^&\\s]+", RegexOption.IGNORE_CASE), "$1[REDACTED]")
+        return safe
+    }
+
+    private fun logException(label: String, error: Throwable) {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            log("$label [cause $depth]: ${current.javaClass.name}: ${current.message ?: "no message"}")
+            current.stackTrace.take(12).forEach { frame -> log("  at $frame") }
+            current = current.cause
+            depth++
+        }
+    }
 
     @Synchronized private fun log(line: String) {
         val safe = redact(line)
