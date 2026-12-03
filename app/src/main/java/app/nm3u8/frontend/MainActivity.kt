@@ -82,7 +82,7 @@ class MainActivity : Activity() {
         runCatching {
             val saved = File(filesDir, "download-session.log")
             if (saved.exists()) {
-                logView.text = saved.readText().takeLast(60_000)
+                logView.text = saved.readText()
                 logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
             }
         }
@@ -209,7 +209,7 @@ class MainActivity : Activity() {
         runCatching {
             val saved = File(filesDir, "download-session.log")
             if (saved.exists()) {
-                logView.text = saved.readText().takeLast(60_000)
+                logView.text = saved.readText()
                 logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
             }
         }
@@ -272,7 +272,6 @@ class MainActivity : Activity() {
         val wasAtBottom = logScroll.childCount == 0 ||
             (logScroll.getChildAt(0).bottom - (logScroll.height + logScroll.scrollY) < dp(24))
         logView.append("\n" + clean)
-        if (logView.text.length > 60_000) logView.text = logView.text.takeLast(45_000)
         if (wasAtBottom) logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
