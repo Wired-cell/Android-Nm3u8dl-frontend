@@ -10,25 +10,9 @@ on:
         description: 'ClearKey as kid:key (hex)'
         required: true
       max_height:
-        description: 'Maximum video height in px'
+        description: 'Selected video maximum height in px'
         required: false
         default: '240'
-      video_start:
-        description: 'First video media segment number'
-        required: false
-        default: '1'
-      video_end:
-        description: 'Last video media segment number (inclusive)'
-        required: false
-        default: '30'
-      audio_start:
-        description: 'First audio media segment number'
-        required: false
-        default: '1'
-      audio_end:
-        description: 'Last audio media segment number (inclusive)'
-        required: false
-        default: '30'
       frame_count:
         description: 'How many stills to extract'
         required: false
@@ -48,15 +32,11 @@ concurrency:
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 180
     env:
       VIDEO_URL: ${{ inputs.video_url }}
       KEY: ${{ inputs.decryption_key }}
       MAX_HEIGHT: ${{ inputs.max_height }}
-      VIDEO_START: ${{ inputs.video_start }}
-      VIDEO_END: ${{ inputs.video_end }}
-      AUDIO_START: ${{ inputs.audio_start }}
-      AUDIO_END: ${{ inputs.audio_end }}
       FRAME_COUNT: ${{ inputs.frame_count }}
       SECONDS_BETWEEN: ${{ inputs.seconds_between }}
       BENTO4_VERSION: '1-6-0-641'
@@ -84,10 +64,10 @@ jobs:
           set -euo pipefail
           curl --fail --location --silent --show-error --retry 0 "$VIDEO_URL" -o mpd.xml
           test -s mpd.xml
+          echo "MPD downloaded."
           wc -c mpd.xml
-          echo "MPD downloaded; signed URL is not printed."
 
-      - name: Fetch unsigned init and selected media segment ranges
+      - name: Fetch every audio and selected video segment
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -102,193 +82,166 @@ jobs:
           NS = "{urn:mpeg:dash:schema:mpd:2011}"
           MPD_URL = os.environ["VIDEO_URL"]
           MAX_HEIGHT = int(os.environ["MAX_HEIGHT"])
-          RANGES = {
-              "video": (int(os.environ["VIDEO_START"]), int(os.environ["VIDEO_END"])),
-              "audio": (int(os.environ["AUDIO_START"]), int(os.environ["AUDIO_END"])),
-          }
-          UA = "Mozilla/5.0 (compatible; DASH-segment-test/1.0)"
+          UA = "Mozilla/5.0 (compatible; DASH-segment-test/2.0)"
 
-          parsed = urllib.parse.urlsplit(MPD_URL)
-          if not parsed.scheme or not parsed.netloc:
-              raise SystemExit("VIDEO_URL is not an absolute HTTP(S) URL")
-          parent_path = parsed.path.rsplit("/", 1)[0] + "/"
-          ROOT = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parent_path, "", ""))
+          def local_name(tag):
+              return tag.rsplit("}", 1)[-1]
 
           def child(node, name):
-              return node.find(NS + name)
+              return next((x for x in list(node) if local_name(x.tag) == name), None)
 
-          def clean_url(base, relative):
-              joined = urllib.parse.urljoin(base, relative)
-              p = urllib.parse.urlsplit(joined)
-              # Test the manifest's path-only media URLs without copying
-              # the MPD's signed query string onto segment requests.
+          def safe_full_path(url):
+              p = urllib.parse.urlsplit(url)
+              # Print the complete scheme/host/path, but never credentials or signed query values.
               return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))
 
+          def media_url(base, relative):
+              joined = urllib.parse.urljoin(base, relative)
+              p = urllib.parse.urlsplit(joined)
+              # The segment URL is derived from the MPD BaseURL/template path.
+              # Preserve the exact host and path; do not inherit the MPD signature.
+              return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+
+          def parse_duration(value):
+              m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", value or "")
+              if not m:
+                  return 0.0
+              d, h, minute, s = m.groups()
+              return int(d or 0)*86400 + int(h or 0)*3600 + int(minute or 0)*60 + float(s or 0)
+
           def segment_pairs(template, total_duration):
-              start = int(template.get("startNumber") or "1")
+              first = int(template.get("startNumber") or "1")
               scale = int(template.get("timescale") or "1")
               timeline = child(template, "SegmentTimeline")
-              pairs = []
+              result = []
               if timeline is not None:
-                  entries = timeline.findall(NS + "S")
-                  number = start
-                  current_time = 0
-                  for index, entry in enumerate(entries):
+                  entries = [x for x in list(timeline) if local_name(x.tag) == "S"]
+                  number, current = first, 0
+                  for i, entry in enumerate(entries):
                       if entry.get("t") is not None:
-                          current_time = int(entry.get("t"))
+                          current = int(entry.get("t"))
                       duration = int(entry.get("d") or "0")
                       repeat = int(entry.get("r") or "0")
                       if duration <= 0:
-                          raise SystemExit("Invalid SegmentTimeline entry: missing/invalid d")
+                          raise RuntimeError("Invalid SegmentTimeline: non-positive segment duration")
                       if repeat < 0:
-                          next_t = entries[index + 1].get("t") if index + 1 < len(entries) else None
-                          end_time = int(next_t) if next_t is not None else int(total_duration * scale)
-                          count = max(1, math.ceil((end_time - current_time) / duration))
+                          next_t = entries[i+1].get("t") if i+1 < len(entries) else None
+                          end = int(next_t) if next_t is not None else math.ceil(total_duration * scale)
+                          count = max(1, math.ceil((end-current)/duration))
                       else:
                           count = repeat + 1
                       for _ in range(count):
-                          pairs.append((number, current_time))
+                          result.append((number, current))
                           number += 1
-                          current_time += duration
+                          current += duration
               else:
                   duration = int(template.get("duration") or "0")
                   if duration <= 0 or total_duration <= 0:
-                      raise SystemExit("No usable SegmentTimeline or SegmentTemplate duration")
+                      raise RuntimeError("MPD has neither a usable SegmentTimeline nor duration")
                   count = math.ceil(total_duration * scale / duration)
-                  pairs = [(start + i, i * duration) for i in range(count)]
-              return pairs
+                  result = [(first+i, i*duration) for i in range(count)]
+              if not result:
+                  raise RuntimeError("MPD produced an empty segment list")
+              return result
 
-          def template_for(rep, aset):
-              t = child(rep, "SegmentTemplate")
-              if t is None:
-                  t = child(aset, "SegmentTemplate")
-              if t is None:
-                  raise SystemExit("Representation has no SegmentTemplate")
-              return t
+          def resolve_template(period, adaptation, representation):
+              template = child(representation, "SegmentTemplate") or child(adaptation, "SegmentTemplate") or child(period, "SegmentTemplate")
+              if template is None:
+                  raise RuntimeError("No inherited SegmentTemplate found for representation " + str(representation.get("id")))
+              return template
 
-          def inherited_base(period, aset, rep):
-              base = ROOT
-              for node in (period, aset, rep):
+          def resolve_base(period, adaptation, representation):
+              parsed = urllib.parse.urlsplit(MPD_URL)
+              base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rsplit("/", 1)[0] + "/", "", ""))
+              for node in (period, adaptation, representation):
                   b = child(node, "BaseURL")
                   if b is not None and b.text and b.text.strip():
-                      base = clean_url(base, b.text.strip())
+                      base = urllib.parse.urljoin(base, b.text.strip())
                       if not base.endswith("/"):
                           base += "/"
               return base
 
-          def substitute(pattern, rep, number, time_value):
-              result = pattern.replace("$RepresentationID$", rep.get("id", ""))
-              result = result.replace("$Bandwidth$", rep.get("bandwidth", ""))
-              result = re.sub(
-                  r"\$Number(?:%0(\d+)d)?\$",
-                  lambda m: str(number).zfill(int(m.group(1) or "0")),
-                  result,
-              )
-              result = re.sub(
-                  r"\$Time(?:%0(\d+)d)?\$",
-                  lambda m: str(time_value).zfill(int(m.group(1) or "0")),
-                  result,
-              )
-              if "$" in result:
-                  raise SystemExit("Unsupported/unresolved DASH template placeholder: " + result)
-              return result
+          def expand(pattern, rep, number, time_value):
+              value = pattern.replace("$RepresentationID$", rep.get("id", ""))
+              value = value.replace("$Bandwidth$", rep.get("bandwidth", ""))
+              value = re.sub(r"\$Number(?:%0(\d+)d)?\$", lambda m: str(number).zfill(int(m.group(1) or "0")), value)
+              value = re.sub(r"\$Time(?:%0(\d+)d)?\$", lambda m: str(time_value).zfill(int(m.group(1) or "0")), value)
+              if "$" in value:
+                  raise RuntimeError("Unresolved DASH template expression: " + value)
+              return value
 
-          def fetch_bytes(url, label):
+          def fetch(url, label, output):
               p = urllib.parse.urlsplit(url)
-              if p.query:
-                  raise SystemExit("Refusing to send query parameters on media request")
+              if not p.scheme or not p.netloc or p.query:
+                  raise RuntimeError("Invalid media URL for " + label + ": " + safe_full_path(url))
               request = urllib.request.Request(url, headers={"User-Agent": UA})
               try:
-                  with urllib.request.urlopen(request, timeout=90) as response:
+                  with urllib.request.urlopen(request, timeout=120) as response, open(output, "ab") as stream:
                       data = response.read()
                       if not data:
-                          raise SystemExit(label + " returned an empty response")
-                      return data
+                          raise RuntimeError(label + " returned an empty response: " + safe_full_path(url))
+                      stream.write(data)
               except urllib.error.HTTPError as error:
-                  raise SystemExit(
-                      f"{label} failed: HTTP {error.code} {error.reason} at {p.path}"
-                  )
-              except Exception as error:
-                  raise SystemExit(f"{label} failed at {p.path}: {type(error).__name__}: {error}")
+                  raise RuntimeError(f"{label}: HTTP {error.code} {error.reason} at {safe_full_path(url)}")
+              print(f"GET {safe_full_path(url)} -> OK ({os.path.getsize(output)} bytes accumulated)", flush=True)
 
           root = ET.parse("mpd.xml").getroot()
-          duration_text = root.get("mediaPresentationDuration", "")
-          duration_match = re.fullmatch(
-              r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?",
-              duration_text,
-          )
-          total_duration = 0.0
-          if duration_match:
-              days, hours, minutes, seconds = duration_match.groups()
-              total_duration = (
-                  int(days or 0) * 86400
-                  + int(hours or 0) * 3600
-                  + int(minutes or 0) * 60
-                  + float(seconds or 0)
-              )
+          total_duration = parse_duration(root.get("mediaPresentationDuration"))
+          chosen = {}
 
-          tracks = {}
-          for period in root.findall(".//" + NS + "Period"):
-              for aset in period.findall(NS + "AdaptationSet"):
-                  kind = (aset.get("contentType") or aset.get("mimeType") or "").lower()
-                  for rep in aset.findall(NS + "Representation"):
-                      mime = (rep.get("mimeType") or kind).lower()
-                      if kind == "audio" or mime.startswith("audio/"):
-                          tracks.setdefault("audio", (period, aset, rep))
+          for period in [x for x in list(root) if local_name(x.tag) == "Period"]:
+              for adaptation in [x for x in list(period) if local_name(x.tag) == "AdaptationSet"]:
+                  kind_hint = (adaptation.get("contentType") or adaptation.get("mimeType") or "").lower()
+                  for rep in [x for x in list(adaptation) if local_name(x.tag) == "Representation"]:
+                      mime = (rep.get("mimeType") or kind_hint).lower()
                       height = int(rep.get("height") or "0")
-                      if kind == "video" or mime.startswith("video/") or height:
-                          if 0 < height <= MAX_HEIGHT:
-                              current = tracks.get("video")
-                              if current is None or height > int(current[2].get("height") or "0"):
-                                  tracks["video"] = (period, aset, rep)
+                      if kind_hint == "audio" or mime.startswith("audio/"):
+                          chosen.setdefault("audio", (period, adaptation, rep))
+                      if (kind_hint == "video" or mime.startswith("video/") or height) and 0 < height <= MAX_HEIGHT:
+                          old = chosen.get("video")
+                          if old is None or height > int(old[2].get("height") or "0"):
+                              chosen["video"] = (period, adaptation, rep)
 
-          for required in ("video", "audio"):
-              if required not in tracks:
-                  raise SystemExit(f"MPD has no suitable {required} representation")
+          if "video" not in chosen or "audio" not in chosen:
+              raise RuntimeError("Could not select both audio and video representations from the MPD")
 
           for kind in ("video", "audio"):
-              period, aset, rep = tracks[kind]
-              template = template_for(rep, aset)
-              init_pattern = template.get("initialization")
-              media_pattern = template.get("media")
+              period, adaptation, rep = chosen[kind]
+              template = resolve_template(period, adaptation, rep)
+              init_pattern, media_pattern = template.get("initialization"), template.get("media")
               if not init_pattern or not media_pattern:
-                  raise SystemExit(f"{kind} SegmentTemplate is missing initialization/media")
+                  raise RuntimeError(kind + " SegmentTemplate must define initialization and media")
               pairs = segment_pairs(template, total_duration)
-              first_allowed = pairs[0][0] if pairs else int(template.get("startNumber") or "1")
-              last_allowed = pairs[-1][0] if pairs else first_allowed - 1
-              first, last = RANGES[kind]
-              if first < first_allowed or last < first or last > last_allowed:
-                  raise SystemExit(
-                      f"{kind} range {first}-{last} is invalid; MPD has {first_allowed}-{last_allowed}"
-                  )
+              first_number, last_number = pairs[0][0], pairs[-1][0]
+              pair_by_number = dict(pairs)
+              base = resolve_base(period, adaptation, rep)
+              init_url = media_url(base, init_pattern)
+              output = kind + "_encrypted.mp4"
+              if os.path.exists(output):
+                  os.remove(output)
 
-              base = inherited_base(period, aset, rep)
-              init_url = clean_url(base, init_pattern)
-              output_name = kind + "_encrypted.mp4"
-              display_path = urllib.parse.urlsplit(clean_url(base, media_pattern.replace("$Number$", "N"))).path
-              print(
-                  f"{kind}: representation={rep.get('id')} "
-                  f"height={rep.get('height', 'audio')} "
-                  f"media_path={display_path} "
-                  f"available_segments={len(pairs)} selected={first}-{last}"
-              )
-              print(f"{kind}: fetching initialization segment")
-              with open(output_name, "wb") as output:
-                  output.write(fetch_bytes(init_url, kind + " init"))
-                  pair_by_number = {number: time_value for number, time_value in pairs}
-                  for number in range(first, last + 1):
-                      relative = substitute(media_pattern, rep, number, pair_by_number[number])
-                      segment_url = clean_url(base, relative)
-                      output.write(fetch_bytes(segment_url, f"{kind} segment {number}"))
-                      if number == first or number % 10 == 0 or number == last:
-                          print(f"{kind}: fetched segment {number}/{last}")
-              size = os.path.getsize(output_name)
+              print(f"{kind.upper()} representation={rep.get('id')} height={rep.get('height', 'audio')}", flush=True)
+              print(f"{kind.upper()} segment-number range: first={first_number}, final={last_number}, total={len(pairs)}", flush=True)
+              print(f"{kind.upper()} initialization full path: {safe_full_path(init_url)}", flush=True)
+              fetch(init_url, kind + " initialization", output)
+
+              print(f"{kind.upper()} download loop: {first_number} through {last_number}", flush=True)
+              for number in range(first_number, last_number + 1):
+                  if number not in pair_by_number:
+                      raise RuntimeError(f"{kind} MPD numbering has a gap at segment {number}; refusing to invent a URL")
+                  relative = expand(media_pattern, rep, number, pair_by_number[number])
+                  url = media_url(base, relative)
+                  fetch(url, f"{kind} segment {number}", output)
+                  if number == first_number or number == last_number or number % 50 == 0:
+                      print(f"{kind}: completed segment {number}/{last_number}", flush=True)
+
+              size = os.path.getsize(output)
               if size < 1024:
-                  raise SystemExit(f"{output_name} is unexpectedly small ({size} bytes)")
-              print(f"{kind}: assembled {output_name} ({size} bytes)")
+                  raise RuntimeError(f"{output} is unexpectedly small ({size} bytes)")
+              print(f"{kind.upper()} complete: {output} ({size} bytes)", flush=True)
           PY
 
-      - name: Decrypt video and audio with Bento4
+      - name: Decrypt both tracks with Bento4
         run: |
           set -euo pipefail
           mp4decrypt --show-progress --key "$KEY" video_encrypted.mp4 video_clear.mp4
@@ -297,33 +250,34 @@ jobs:
           test -s audio_clear.mp4
           ls -lh video_clear.mp4 audio_clear.mp4
 
-      - name: Mux decrypted tracks
+      - name: Merge decrypted video and audio
         run: |
           set -euo pipefail
           ffmpeg -hide_banner -loglevel warning -y \
             -i video_clear.mp4 -i audio_clear.mp4 \
-            -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart clear.mp4
-          test -s clear.mp4
+            -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart full-video.mp4
+          test -s full-video.mp4
           ffprobe -v error -show_entries stream=codec_type,codec_name,width,height \
-            -show_entries format=duration -of default=nw=1 clear.mp4 | tee probe.txt
+            -show_entries format=duration -of default=nw=1 full-video.mp4 | tee probe.txt
 
-      - name: Extract stills
+      - name: Extract frame captures
         run: |
           set -euo pipefail
           mkdir -p shots
-          ffmpeg -hide_banner -loglevel error -y -i clear.mp4 \
+          ffmpeg -hide_banner -loglevel error -y -i full-video.mp4 \
             -vf "fps=1/${SECONDS_BETWEEN},scale=-2:${MAX_HEIGHT}" \
             -frames:v "$FRAME_COUNT" -q:v 3 shots/shot_%03d.jpg
           ffmpeg -hide_banner -loglevel error -y -i 'shots/shot_%03d.jpg' \
             -vf "scale=320:-2,tile=4x3:padding=4" -frames:v 1 contact-sheet.jpg
-          ls -lh shots
           test "$(find shots -maxdepth 1 -name 'shot_*.jpg' | wc -l)" -gt 0
+          ls -lh shots contact-sheet.jpg
 
-      - name: Upload stills (not the video)
+      - name: Upload full video and frame captures
         uses: actions/upload-artifact@v4
         with:
-          name: shots-${{ github.run_number }}
+          name: full-video-and-frames-${{ github.run_number }}
           path: |
+            full-video.mp4
             shots/
             contact-sheet.jpg
             probe.txt
@@ -331,10 +285,10 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Diagnostics
+      - name: Failure diagnostics
         if: failure()
         run: |
           set +e
-          echo "Generated files (no signed URL or key values):"
+          echo "Generated file inventory (no signed query strings or decryption key values):"
           ls -lh mpd.xml video_encrypted.mp4 audio_encrypted.mp4 \
-            video_clear.mp4 audio_clear.mp4 clear.mp4 2>/dev/null || true
+            video_clear.mp4 audio_clear.mp4 full-video.mp4 2>/dev/null || true
