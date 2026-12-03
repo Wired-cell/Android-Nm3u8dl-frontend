@@ -11,8 +11,8 @@ android {
         applicationId = "app.nm3u8.frontend"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.0.0"
+        versionCode = 23
+        versionName = "2.1.0"
     }
 
     packaging {
@@ -37,9 +37,11 @@ android {
 
 tasks.register("verifyArm64Payload") {
     doLast {
-        val binary = file("src/main/jniLibs/arm64-v8a/libmp4decrypt.so")
-        if (!binary.exists() || !binary.canExecute()) {
-            throw GradleException("Missing executable ARM64 Bento4 mp4decrypt. Run the native build workflow step.")
+        listOf("libmp4decrypt.so", "libmp4mux.so").forEach { name ->
+            val binary = file("src/main/jniLibs/arm64-v8a/$name")
+            if (!binary.exists() || !binary.canExecute()) {
+                throw GradleException("Missing executable ARM64 Bento4 $name. Run the native build workflow step.")
+            }
         }
     }
 }
