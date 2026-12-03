@@ -145,7 +145,11 @@ jobs:
               return result
 
           def resolve_template(period, adaptation, representation):
-              template = child(representation, "SegmentTemplate") or child(adaptation, "SegmentTemplate") or child(period, "SegmentTemplate")
+              template = child(representation, "SegmentTemplate")
+              if template is None:
+                  template = child(adaptation, "SegmentTemplate")
+              if template is None:
+                  template = child(period, "SegmentTemplate")
               if template is None:
                   raise RuntimeError("No inherited SegmentTemplate found for representation " + str(representation.get("id")))
               return template
