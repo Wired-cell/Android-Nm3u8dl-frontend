@@ -42,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: grab-frames-\${{ github.ref }}
+  group: grab-frames-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -50,15 +50,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      VIDEO_URL: \${{ inputs.video_url }}
-      KEY: \${{ inputs.decryption_key }}
-      MAX_HEIGHT: \${{ inputs.max_height }}
-      VIDEO_START: \${{ inputs.video_start }}
-      VIDEO_END: \${{ inputs.video_end }}
-      AUDIO_START: \${{ inputs.audio_start }}
-      AUDIO_END: \${{ inputs.audio_end }}
-      FRAME_COUNT: \${{ inputs.frame_count }}
-      SECONDS_BETWEEN: \${{ inputs.seconds_between }}
+      VIDEO_URL: ${{ inputs.video_url }}
+      KEY: ${{ inputs.decryption_key }}
+      MAX_HEIGHT: ${{ inputs.max_height }}
+      VIDEO_START: ${{ inputs.video_start }}
+      VIDEO_END: ${{ inputs.video_end }}
+      AUDIO_START: ${{ inputs.audio_start }}
+      AUDIO_END: ${{ inputs.audio_end }}
+      FRAME_COUNT: ${{ inputs.frame_count }}
+      SECONDS_BETWEEN: ${{ inputs.seconds_between }}
       BENTO4_VERSION: '1-6-0-641'
 
     steps:
@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o bento4.zip \
-            "https://www.bok.net/Bento4/binaries/Bento4-SDK-\${BENTO4_VERSION}.x86_64-unknown-linux.zip"
+            "https://www.bok.net/Bento4/binaries/Bento4-SDK-${BENTO4_VERSION}.x86_64-unknown-linux.zip"
           unzip -q bento4.zip -d bento4
           BENTO_BIN="$PWD/$(find bento4 -maxdepth 1 -type d -name 'Bento4-SDK-*')/bin"
           echo "$BENTO_BIN" >> "$GITHUB_PATH"
@@ -312,7 +312,7 @@ jobs:
           set -euo pipefail
           mkdir -p shots
           ffmpeg -hide_banner -loglevel error -y -i clear.mp4 \
-            -vf "fps=1/\${SECONDS_BETWEEN},scale=-2:\${MAX_HEIGHT}" \
+            -vf "fps=1/${SECONDS_BETWEEN},scale=-2:${MAX_HEIGHT}" \
             -frames:v "$FRAME_COUNT" -q:v 3 shots/shot_%03d.jpg
           ffmpeg -hide_banner -loglevel error -y -i 'shots/shot_%03d.jpg' \
             -vf "scale=320:-2,tile=4x3:padding=4" -frames:v 1 contact-sheet.jpg
@@ -322,7 +322,7 @@ jobs:
       - name: Upload stills (not the video)
         uses: actions/upload-artifact@v4
         with:
-          name: shots-\${{ github.run_number }}
+          name: shots-${{ github.run_number }}
           path: |
             shots/
             contact-sheet.jpg
